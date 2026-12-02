@@ -23,7 +23,7 @@ Place CSV files in `data\`. The repository includes:
 Use Python 3.10 or later. Install the packages used by the evaluator:
 
 ```powershell
-python -m pip install numpy scikit-learn matplotlib
+python -m pip install numpy scikit-learn matplotlib tabulate
 ```
 
 ## Run an evaluation
@@ -51,6 +51,21 @@ To treat a dataset as unlabeled:
 
 ```powershell
 python evaluate_dca.py --dataset churn --no-target
+```
+
+Compare DCA and K-means on the same local dataset:
+
+```powershell
+python compare_dca_kmeans.py --dataset bankVN80k
+```
+
+By default, the script evaluates all CSV files in `data\`, infers the cluster
+count from the target column, and writes the comparison to
+`results\dca_kmeans_comparison.csv`. To run one unlabeled dataset, provide the
+cluster count explicitly:
+
+```powershell
+python compare_dca_kmeans.py --dataset churn --no-target --n-clusters 3
 ```
 
 ## Estimate the number of clusters with the elbow method
@@ -104,6 +119,7 @@ runtime, iterations, and these metrics:
 | Penalty | Raw exact-penalty value `p(U) = sum(u * (1 - u))`; zero means memberships are integral. | Lower |
 | Normalized penalty | Raw penalty divided by its maximum over column-simplex memberships; ranges from 0 (hard) to 1 (maximally diffuse). | Lower |
 | Silhouette | Cohesion and separation of the predicted clusters. | Higher |
+| Davies-Bouldin Index | Average similarity between each cluster and its most similar other cluster. | Lower |
 | Adjusted Rand Index (ARI) | Agreement between predicted clusters and the provided target labels, adjusted for chance. | Higher |
 
 The result key and elbow CSV column `mssc` remain aliases for `soft_mssc` for
@@ -129,6 +145,9 @@ against the original initialization strategy.
 
 Silhouette is reported on its standard `[-1, 1]` scale. ARI is also reported
 on its standard scale and is only available when a target column is included.
+The Davies-Bouldin Index is computed using all samples and is lower for more
+compact, better-separated clusters. It is left blank when the clustering has
+fewer than two clusters or assigns every sample to its own cluster.
 Silhouette is calculated on up to 2,000 randomly selected samples when the
 dataset is larger; the subset is reproducible for a given `--random-state` and
 includes at least one sample from every predicted cluster when there are at

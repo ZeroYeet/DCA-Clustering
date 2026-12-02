@@ -12,11 +12,13 @@ import numpy as np
 from sklearn.decomposition import PCA
 from sklearn.metrics import (
     adjusted_rand_score,
+    davies_bouldin_score,
     silhouette_score,
 )
+from tabulate import tabulate
 
-from benchmark_data import load_csv_file
-from dca import ip_dca
+from benchmark_data import load_csv_file, sample_indices_preserving_clusters
+from model.dca import ip_dca
 
 
 ROOT_DIR = Path(__file__).resolve().parent
@@ -33,37 +35,6 @@ def resolve_cluster_count(
     if true_labels is None:
         raise ValueError("n_clusters is required when the dataset has no target column")
     return len(set(true_labels.tolist()))
-
-
-def _sample_indices_preserving_clusters(
-    labels: np.ndarray,
-    sample_size: int,
-    random_state: int,
-) -> np.ndarray | None:
-    _, cluster_ids = np.unique(labels, return_inverse=True)
-    cluster_count = int(cluster_ids.max()) + 1
-    if cluster_count > sample_size:
-        return None
-
-    rng = np.random.default_rng(random_state)
-    sample_indices = rng.choice(len(labels), size=sample_size, replace=False)
-    sampled_cluster_ids = cluster_ids[sample_indices]
-    sampled_counts = np.bincount(sampled_cluster_ids, minlength=cluster_count)
-
-    for cluster_id in np.flatnonzero(sampled_counts == 0):
-        replaceable_positions = np.flatnonzero(
-            sampled_counts[sampled_cluster_ids] > 1
-        )
-        replace_position = int(rng.choice(replaceable_positions))
-        previous_cluster_id = sampled_cluster_ids[replace_position]
-        sampled_cluster_ids[replace_position] = cluster_id
-        sample_indices[replace_position] = rng.choice(
-            np.flatnonzero(cluster_ids == cluster_id)
-        )
-        sampled_counts[cluster_id] += 1
-        sampled_counts[previous_cluster_id] -= 1
-
-    return sample_indices
 
 
 def save_pca_plot(
@@ -88,7 +59,7 @@ def save_pca_plot(
             ]
         )
 
-    sample_indices = _sample_indices_preserving_clusters(
+    sample_indices = sample_indices_preserving_clusters(
         sample_labels,
         sample_size,
         random_state,
@@ -195,10 +166,11 @@ def evaluate_dataset(
     predicted_labels = result["labels"]
     predicted_cluster_count = len(set(predicted_labels.tolist()))
     silhouette = None
+    davies_bouldin = None
     ari = None
     sample_size = min(2000, len(predicted_labels))
     if sample_size < len(predicted_labels):
-        sample_indices = _sample_indices_preserving_clusters(
+        sample_indices = sample_indices_preserving_clusters(
             predicted_labels,
             sample_size,
             random_state,
@@ -212,6 +184,10 @@ def evaluate_dataset(
         metric_cluster_count = len(set(metric_labels.tolist()))
         if 1 < metric_cluster_count < len(metric_labels):
             silhouette = float(silhouette_score(metric_features, metric_labels))
+    if 1 < predicted_cluster_count < len(predicted_labels):
+        davies_bouldin = float(
+            davies_bouldin_score(features, predicted_labels)
+        )
     if true_labels is not None:
         ari = float(adjusted_rand_score(true_labels, predicted_labels))
     if pca_plot_path is not None:
@@ -237,6 +213,7 @@ def evaluate_dataset(
         # "normalized_penalty": result["normalized_penalty"],
         # "penalized_objective": result["penalized_objective"],
         "silhouette": silhouette,
+        "davies_bouldin": davies_bouldin,
         "ari": ari,
         "runtime_seconds": runtime_seconds,
         "iterations": result["iterations"],
@@ -257,22 +234,22 @@ def print_results(results: list[dict[str, Any]]) -> None:
         # ("penalty", "Penalty"),
         # ("normalized_penalty", "Norm. penalty"),
         ("silhouette", "Silhouette"),
+        ("davies_bouldin", "Davies-Bouldin"),
         ("ari", "ARI"),
         ("runtime_seconds", "Runtime (s)"),
     )
-    widths = {
-        key: max(len(title), *(len(str(result[key])) for result in results))
-        for key, title in columns
-    }
-    print("  ".join(title.ljust(widths[key]) for key, title in columns))
-    for result in results:
-        values = []
-        for key, _ in columns:
-            value = result[key]
-            if isinstance(value, float):
-                value = f"{value:.4f}"
-            values.append(str(value).ljust(widths[key]))
-        print("  ".join(values))
+    rows = [[result[key] for key, _ in columns] for result in results]
+    print(
+        tabulate(
+            rows,
+            headers=[title for _, title in columns],
+            tablefmt="grid",
+            floatfmt=".4f",
+            missingval="N/A",
+            numalign="right",
+            stralign="left",
+        )
+    )
 
 
 def save_csv(results: list[dict[str, Any]], output_path: Path) -> None:
@@ -342,7 +319,7 @@ def main() -> None:
         action="store_true",
         help=(
             "Treat every CSV column as a feature and evaluate using internal "
-            "metrics only (Silhouette)."
+            "metrics only (Silhouette and Davies-Bouldin)."
         ),
     )
     parser.add_argument(

@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 
 from benchmark_data import load_csv_file
-from dca import ip_dca
+from model.dca import ip_dca
 
 
 ROOT_DIR = Path(__file__).resolve().parent
