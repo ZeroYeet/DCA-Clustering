@@ -231,4 +231,6 @@ __marimo__/
 # Built Visual Studio Code Extensions
 *.vsix
 
-result/
+.tests/
+algorithm_changes.txt
+algorithm_procedure.txt
