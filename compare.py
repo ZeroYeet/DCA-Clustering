@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import argparse
 import csv
+import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 from sklearn.metrics import (
@@ -14,8 +15,14 @@ from sklearn.metrics import (
 )
 from tabulate import tabulate
 
-from benchmark_data import load_csv_file, sample_indices_preserving_clusters
-from model.dca import ip_dca
+from benchmark_data import (
+    load_csv_file,
+    load_csv_file_with_feature_names,
+    sample_indices_preserving_clusters,
+)
+from feature_selection import apply_feature_subset, prompt_for_feature_subset
+from model.dca import hard_mssc_objective, ip_dca
+from model.fcm import fuzzy_c_means
 from model.kmeans import kmeans
 
 
@@ -23,6 +30,42 @@ ROOT_DIR = Path(__file__).resolve().parent
 DATA_DIR = ROOT_DIR / "data"
 RESULTS_DIR = ROOT_DIR / "results"
 METRIC_SAMPLE_LIMIT = 2000
+
+ProgressCallback = Callable[[str, int, int], None]
+
+
+def format_duration(seconds: float) -> str:
+    total_seconds = max(0, int(seconds))
+    minutes, seconds = divmod(total_seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+    return f"{minutes:02d}:{seconds:02d}"
+
+
+def show_progress(
+    completed: int,
+    total: int,
+    dataset_name: str,
+    algorithm: str,
+    start_time: float,
+) -> None:
+    elapsed = time.perf_counter() - start_time
+    eta = (
+        format_duration(elapsed / completed * (total - completed))
+        if completed
+        else "--:--"
+    )
+    fraction = completed / total
+    bar_width = 30
+    filled = int(bar_width * fraction)
+    bar = "#" * filled + "-" * (bar_width - filled)
+    sys.stdout.write(
+        f"\r[{bar}] {fraction:6.1%} | {dataset_name} | {algorithm} | ETA {eta}"
+    )
+    sys.stdout.flush()
+    if completed == total:
+        sys.stdout.write("\n")
 
 
 def _score_clustering(
@@ -71,16 +114,21 @@ def evaluate_dataset(
     n_clusters: int | None = None,
     n_init: int = 10,
     t: float = 10.0,
+    fuzziness: float = 2.0,
     max_iter: int = 1000,
     tol: float = 1e-6,
     random_state: int = 42,
     vns_init: bool = True,
+    progress_callback: ProgressCallback | None = None,
+    feature_indices: np.ndarray | None = None,
 ) -> list[dict[str, Any]]:
-    """Run DCA and K-means on the same preprocessed CSV dataset."""
+    """Run DCA, K-means, and FCM on the same preprocessed CSV dataset."""
     if n_init <= 0:
         raise ValueError("n_init must be positive")
     if max_iter <= 0:
         raise ValueError("max_iter must be positive")
+    if not np.isfinite(fuzziness) or fuzziness <= 1.0:
+        raise ValueError("fuzziness must be finite and greater than 1")
 
     features, true_labels = load_csv_file(
         dataset_path,
@@ -88,12 +136,18 @@ def evaluate_dataset(
         has_header=has_header,
         include_target=include_target,
     )
+    features = apply_feature_subset(features, feature_indices)
     if n_clusters is None:
         if true_labels is None:
             raise ValueError("n_clusters is required when the dataset has no target")
         n_clusters = len(np.unique(true_labels))
     if not 2 <= n_clusters <= len(features):
         raise ValueError("n_clusters must be in [2, n_samples]")
+
+    dca_progress_callback = None
+    if progress_callback is not None:
+        def dca_progress_callback(completed: int, total: int) -> None:
+            progress_callback("DCA", completed, total)
 
     dca_start = time.perf_counter()
     dca_result = ip_dca(
@@ -104,6 +158,7 @@ def evaluate_dataset(
         tol=tol,
         random_state=random_state,
         n_init=n_init,
+        progress_callback=dca_progress_callback,
         vns_init=vns_init,
     )
     dca_runtime = time.perf_counter() - dca_start
@@ -119,9 +174,30 @@ def evaluate_dataset(
         )
         if best_kmeans is None or result["inertia"] < best_kmeans["inertia"]:
             best_kmeans = result
+        if progress_callback is not None:
+            progress_callback("KMeans", init_index + 1, n_init)
     kmeans_runtime = time.perf_counter() - kmeans_start
     if best_kmeans is None:
         raise RuntimeError("K-means did not produce a clustering solution")
+
+    fcm_start = time.perf_counter()
+    best_fcm = None
+    for init_index in range(n_init):
+        result = fuzzy_c_means(
+            features,
+            n_clusters,
+            fuzziness=fuzziness,
+            max_iter=max_iter,
+            tol=tol,
+            random_state=random_state + init_index,
+        )
+        if best_fcm is None or result["objective"] < best_fcm["objective"]:
+            best_fcm = result
+        if progress_callback is not None:
+            progress_callback("FCM", init_index + 1, n_init)
+    fcm_runtime = time.perf_counter() - fcm_start
+    if best_fcm is None:
+        raise RuntimeError("FCM failed to produce a clustering solution")
 
     results = []
     for algorithm, labels, objective, runtime, iterations in (
@@ -138,6 +214,13 @@ def evaluate_dataset(
             best_kmeans["inertia"],
             kmeans_runtime,
             best_kmeans["iterations"],
+        ),
+        (
+            "FCM",
+            best_fcm["labels"],
+            hard_mssc_objective(features, best_fcm["labels"]),
+            fcm_runtime,
+            best_fcm["iterations"],
         ),
     ):
         cluster_count, davies_bouldin, silhouette, ari = _score_clustering(
@@ -204,7 +287,7 @@ def main() -> None:
         raise FileNotFoundError(f"No CSV datasets found in {DATA_DIR}")
 
     parser = argparse.ArgumentParser(
-        description="Compare DCA and K-means on local CSV datasets."
+        description="Compare DCA, K-means, and FCM on local CSV datasets."
     )
     parser.add_argument(
         "--dataset",
@@ -226,6 +309,12 @@ def main() -> None:
     )
     parser.add_argument("--n-init", type=int, default=10)
     parser.add_argument("--t", type=float, default=10.0)
+    parser.add_argument(
+        "--fuzziness",
+        type=float,
+        default=2.0,
+        help="FCM fuzzifier; must be greater than 1 (default: 2).",
+    )
     parser.add_argument("--max-iter", type=int, default=1000)
     parser.add_argument("--tol", type=float, default=1e-6)
     parser.add_argument("--random-state", type=int, default=42)
@@ -233,7 +322,10 @@ def main() -> None:
     parser.add_argument(
         "--output",
         type=Path,
-        help="CSV output path; defaults to results/<dataset>_dca_kmeans_comparison.csv.",
+        help=(
+            "CSV output path; defaults to results/"
+            "<dataset>_dca_kmeans_fcm_comparison.csv."
+        ),
     )
     args = parser.parse_args()
 
@@ -247,6 +339,8 @@ def main() -> None:
         parser.error("--max-iter must be positive")
     if args.t <= 0:
         parser.error("--t must be positive")
+    if not np.isfinite(args.fuzziness) or args.fuzziness <= 1.0:
+        parser.error("--fuzziness must be finite and greater than 1")
     if args.tol < 0:
         parser.error("--tol must be non-negative")
 
@@ -256,7 +350,49 @@ def main() -> None:
         else [path for path in dataset_paths if path.stem == args.dataset]
     )
     results = []
-    for path in selected_paths:
+    total_progress = len(selected_paths) * 3 * args.n_init
+    feature_indices_by_path: dict[Path, np.ndarray | None] = {}
+    if sys.stdin.isatty():
+        for path in selected_paths:
+            (
+                features,
+                _,
+                feature_names,
+                feature_groups,
+            ) = load_csv_file_with_feature_names(
+                path,
+                target_column=args.target_column,
+                has_header=False if args.no_header else None,
+                include_target=not args.no_target,
+            )
+            feature_indices_by_path[path] = prompt_for_feature_subset(
+                features,
+                feature_names,
+                feature_groups=feature_groups,
+            )
+
+    progress_started = time.perf_counter()
+    show_progress(0, total_progress, selected_paths[0].name, "DCA", progress_started)
+    for dataset_index, path in enumerate(selected_paths):
+        feature_indices = feature_indices_by_path.get(path)
+
+        def update_progress(
+            algorithm: str,
+            completed: int,
+            _: int,
+        ) -> None:
+            algorithm_index = {"DCA": 0, "KMeans": 1, "FCM": 2}[algorithm]
+            overall_completed = (
+                dataset_index * 3 + algorithm_index
+            ) * args.n_init + completed
+            show_progress(
+                overall_completed,
+                total_progress,
+                path.name,
+                algorithm,
+                progress_started,
+            )
+
         results.extend(
             evaluate_dataset(
                 path,
@@ -266,18 +402,21 @@ def main() -> None:
                 n_clusters=args.n_clusters,
                 n_init=args.n_init,
                 t=args.t,
+                fuzziness=args.fuzziness,
                 max_iter=args.max_iter,
                 tol=args.tol,
                 random_state=args.random_state,
                 vns_init=not args.no_vns,
+                progress_callback=update_progress,
+                feature_indices=feature_indices,
             )
         )
 
     print_results(results)
     output_path = args.output or RESULTS_DIR / (
-        f"{selected_paths[0].stem}_dca_kmeans_comparison.csv"
+        f"{selected_paths[0].stem}_dca_kmeans_fcm_comparison.csv"
         if len(selected_paths) == 1
-        else "dca_kmeans_comparison.csv"
+        else "dca_kmeans_fcm_comparison.csv"
     )
     save_csv(results, output_path)
     print(f"\nCSV exported to: {output_path}")
