@@ -17,7 +17,12 @@ from sklearn.metrics import (
 )
 from tabulate import tabulate
 
-from benchmark_data import load_csv_file, sample_indices_preserving_clusters
+from benchmark_data import (
+    load_csv_file,
+    load_csv_file_with_feature_names,
+    sample_indices_preserving_clusters,
+)
+from feature_selection import apply_feature_subset, prompt_for_feature_subset
 from model.dca import ip_dca
 
 
@@ -139,6 +144,7 @@ def evaluate_dataset(
     progress_callback: Callable[[int, int], None] | None = None,
     pca_plot_path: Path | None = None,
     vns_init: bool = True,
+    feature_indices: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Run IP-DCA on one CSV dataset from the local data directory."""
     features, true_labels = load_csv_file(
@@ -147,6 +153,7 @@ def evaluate_dataset(
         has_header=has_header,
         include_target=include_target,
     )
+    features = apply_feature_subset(features, feature_indices)
     cluster_count = resolve_cluster_count(true_labels, n_clusters)
 
     start = time.perf_counter()
@@ -370,9 +377,31 @@ def main() -> None:
     output_path = args.output or default_output
     results = []
     total_runs = len(selected_paths) * args.n_init
+    feature_indices_by_path: dict[Path, np.ndarray | None] = {}
+    if sys.stdin.isatty():
+        for path in selected_paths:
+            (
+                features,
+                _,
+                feature_names,
+                feature_groups,
+            ) = load_csv_file_with_feature_names(
+                path,
+                target_column=args.target_column,
+                has_header=False if args.no_header else None,
+                include_target=not args.no_target,
+            )
+            feature_indices_by_path[path] = prompt_for_feature_subset(
+                features,
+                feature_names,
+                feature_groups=feature_groups,
+            )
+
     progress_started = time.perf_counter()
     show_progress(0, total_runs, selected_paths[0].name, progress_started)
     for dataset_index, path in enumerate(selected_paths):
+        feature_indices = feature_indices_by_path.get(path)
+
         def update_progress(completed: int, _: int) -> None:
             overall_completed = dataset_index * args.n_init + completed
             show_progress(
@@ -397,6 +426,7 @@ def main() -> None:
                 progress_callback=update_progress,
                 pca_plot_path=RESULTS_DIR / f"{path.stem}_pca.png",
                 vns_init=not args.no_vns,
+                feature_indices=feature_indices,
             )
         )
 
